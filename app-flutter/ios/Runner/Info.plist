@@ -4,6 +4,17 @@
 <dict>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
+	<!-- Dev only: the Faro backend runs on the LAN over plain HTTP (e.g.
+	     http://192.168.0.26:8765). iOS blocks cleartext by default; this
+	     exempts local-network hosts so the device can reach it. In
+	     production the backend runs on-device, so this exception goes away. -->
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Faro se conecta a tu servidor Faro en la red local para reconocer rostros durante el desarrollo.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Faro usa la cámara para reconocer rostros conocidos. La foto se procesa en el dispositivo y no se envía a ningún servidor.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

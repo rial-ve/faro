@@ -51,3 +51,25 @@ El script falla si el coseno entre ONNX y TFLite cae por debajo de 0.999.
 - ✅ **004.9** — voz con flutter_tts
 - 🟡 **004.10** — smoke E2E (offline OK; teléfono pendiente del usuario)
 - ✅ **004.11** — Learning Card cerrada
+
+## Alineación 5-puntos (experimento 005)
+
+El 004 cerró con un hallazgo: el crop por bounding box no alinea el rostro como
+sí hace el servidor, y eso tira el reconocimiento del path desplegado de 0.61 a
+0.27 (por debajo del umbral 0.45). El 005 lo cierra:
+
+- `face/face_detector.dart` activa `enableLandmarks: true` y expone los 5
+  puntos ArcFace (ojos, nariz, comisuras) en `DetectedFace.landmarks5`.
+- `face/embedder.dart` reemplaza el crop cuadrado por `_alignNormCrop`: una
+  transformación de similitud (mínimos cuadrados) a la plantilla canónica
+  `arcface_dst` + warp bilineal a 112×112. Replica el `norm_crop` de
+  InsightFace que corre el servidor. Si ML Kit no devuelve los 5 puntos
+  (p.ej. perfil), cae al crop cuadrado de antes.
+- `face/face_overlay.dart` dibuja los 5 landmarks en rojo sobre el rostro —
+  ayuda visual para verificar en el teléfono que caen donde deben.
+
+Validado offline (`scripts/smoke_recognize_embedding.py`): la fila desplegada
+sube de **0.27 → 0.61**, y el warp en Dart reproduce el de skimage a cos ≥ 0.999.
+**Pendiente:** medirlo en hardware real (los landmarks de ML Kit, no los de
+InsightFace, son la variable que el smoke offline no puede ejercitar). Ver
+[experimento 005](../experiments/005-ondevice-alignment/).

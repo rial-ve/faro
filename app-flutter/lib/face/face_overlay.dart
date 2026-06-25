@@ -40,6 +40,23 @@ class FaceOverlay extends StatelessWidget {
                     ),
                   ),
                 ),
+              // The five ArcFace landmarks that drive the alignment (005). If a
+              // dot misses the eye/nose/mouth, that explains a weak match — the
+              // visual check the test card calls for.
+              if (face?.landmarks5 != null)
+                for (final p in face!.landmarks5!)
+                  Positioned(
+                    left: p.dx * scale - 4,
+                    top: p.dy * scale - 4,
+                    child: Container(
+                      width: 8,
+                      height: 8,
+                      decoration: const BoxDecoration(
+                        color: Colors.redAccent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
             ],
           );
         },

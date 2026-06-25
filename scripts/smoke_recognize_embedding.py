@@ -42,6 +42,7 @@ import cv2
 import numpy as np
 import tensorflow as tf
 from insightface.app import FaceAnalysis
+from insightface.utils import face_align
 from PIL import Image, ImageOps
 
 from app.perception.face import MobileFaceNetEmbedder, cosine_similarity
@@ -56,17 +57,15 @@ def _load_rgb(path: Path) -> np.ndarray:
     return np.array(img)
 
 
-def _bbox_largest(detector: FaceAnalysis, rgb: np.ndarray) -> tuple[int, int, int, int]:
-    bgr = rgb[:, :, ::-1]
-    faces = detector.get(bgr)
+def _largest_face(detector: FaceAnalysis, rgb: np.ndarray):
+    faces = detector.get(rgb[:, :, ::-1])
     if not faces:
         sys.exit("No face detected — try a clearer photo.")
-    f = max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
-    x1, y1, x2, y2 = f.bbox.astype(int).tolist()
-    return x1, y1, x2, y2
+    return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]))
 
 
 def _phone_style_crop(rgb: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
+    """004 on-device path: bounding box -> 1.1x square crop, no alignment."""
     x1, y1, x2, y2 = bbox
     w, h = x2 - x1, y2 - y1
     cx, cy = x1 + w / 2, y1 + h / 2
@@ -78,6 +77,19 @@ def _phone_style_crop(rgb: np.ndarray, bbox: tuple[int, int, int, int]) -> np.nd
     B = min(rgb.shape[0], int(cy + half))
     crop = rgb[T:B, L:R]
     return cv2.resize(crop, (112, 112), interpolation=cv2.INTER_LINEAR)
+
+
+def _phone_style_align(rgb: np.ndarray, kps: np.ndarray) -> np.ndarray:
+    """005 on-device path: 5-point similarity warp to the ArcFace template.
+
+    Offline proxy for lib/face/embedder.dart::_alignNormCrop. The Dart code
+    solves the same similarity transform by linear least squares and warps by
+    hand; it matches this skimage norm_crop at cos >= 0.9998 (verified during
+    005), so this row faithfully predicts the aligned on-device embedding —
+    modulo the one variable Python can't exercise: ML Kit's landmarks instead
+    of insightface's kps."""
+    aligned_bgr = face_align.norm_crop(rgb[:, :, ::-1], landmark=kps, image_size=112)
+    return aligned_bgr[:, :, ::-1]
 
 
 def _phone_embed(rgb_crop: np.ndarray, interp: tf.lite.Interpreter) -> np.ndarray:
@@ -169,43 +181,47 @@ def main() -> None:
             sys.exit(f"Server-side embed failed (no face) for {path}")
         return emb
 
-    def phone_embed_path(path: Path) -> np.ndarray:
+    def phone_embeds(path: Path) -> tuple[np.ndarray, np.ndarray]:
+        """Returns (bbox-crop embedding [004], aligned embedding [005])."""
         rgb = _load_rgb(path)
-        bbox = _bbox_largest(detector, rgb)
-        crop = _phone_style_crop(rgb, bbox)
-        return _phone_embed(crop, interp)
+        face = _largest_face(detector, rgb)
+        bbox = tuple(face.bbox.astype(int).tolist())
+        bbox_emb = _phone_embed(_phone_style_crop(rgb, bbox), interp)
+        align_emb = _phone_embed(_phone_style_align(rgb, face.kps), interp)
+        return bbox_emb, align_emb
 
-    print("\nComputing four embeddings on (enroll, recognize)…")
+    print("\nComputing embeddings on (enroll, recognize)…")
     s_enroll = server_embed(enroll_path)
     s_recog = server_embed(recognize_path)
-    p_enroll = phone_embed_path(enroll_path)
-    p_recog = phone_embed_path(recognize_path)
-    phone_emb = p_recog  # for the live POST below
+    pb_enroll, pa_enroll = phone_embeds(enroll_path)
+    pb_recog, pa_recog = phone_embeds(recognize_path)
+    phone_emb = pa_recog  # aligned vector is the 005 wire payload for the POST
 
     matrix = [
-        ("server enroll  vs  server recognize", cosine_similarity(s_enroll, s_recog)),
-        ("phone enroll   vs  phone recognize",  cosine_similarity(p_enroll, p_recog)),
-        ("server enroll  vs  phone recognize",  cosine_similarity(s_enroll, p_recog)),
-        ("server recog.  vs  phone recognize",  cosine_similarity(s_recog, p_recog)),
+        ("server enroll  vs  server recognize",          cosine_similarity(s_enroll, s_recog)),
+        ("server enroll  vs  phone recognize [004 bbox]", cosine_similarity(s_enroll, pb_recog)),
+        ("server enroll  vs  phone recognize [005 align]", cosine_similarity(s_enroll, pa_recog)),
+        ("phone-align enroll vs phone-align recognize",   cosine_similarity(pa_enroll, pa_recog)),
+        ("same photo: bbox crop vs 5-pt align",           cosine_similarity(pb_recog, pa_recog)),
     ]
     print()
     print("Similarity matrix")
-    print("-" * 60)
+    print("-" * 64)
     for label, value in matrix:
         verdict = "MATCH" if value >= 0.45 else "no match"
-        print(f"  {label:<42}  {value:+.4f}  {verdict}")
+        print(f"  {label:<46}  {value:+.4f}  {verdict}")
     print()
     print("Reading guide")
-    print("-" * 60)
+    print("-" * 64)
     print(
         "  row 1 — baseline: same person, both server-side. ≥ 0.45 expected.\n"
-        "  row 2 — phone path consistent with itself.\n"
-        "  row 3 — enrol server, recognise phone. THIS is the deployed shape\n"
-        "          if a person was enrolled via the 002 web form and then\n"
-        "          recognised from the Flutter app.\n"
-        "  row 4 — same photo, different preprocessing. Tells us the pure\n"
-        "          alignment delta between server (5-pt landmarks) and\n"
-        "          phone (simple bbox square crop)."
+        "  row 2 — THE deployed shape with the 004 bbox crop (no alignment).\n"
+        "          This is the row that sat at ~0.27 and failed the threshold.\n"
+        "  row 3 — THE deployed shape with the 005 five-point alignment. The\n"
+        "          fix lands here: it should jump back over 0.45, near row 1.\n"
+        "  row 4 — aligned phone path consistent with itself.\n"
+        "  row 5 — same photo, bbox crop vs aligned. Quantifies the pure\n"
+        "          preprocessing delta the alignment recovers."
     )
 
     base = os.environ.get("FARO_BASE_URL")
